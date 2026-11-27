@@ -1,0 +1,612 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Opencode Power Consumption Estimate</title>
+    <link rel="stylesheet" href="./vendor/fonts/fonts.css" />
+    <script src="./vendor/chart.umd.js"></script>
+    <style>
+      :root {
+        --bg: #0f1115; --panel: #171a21; --ink: #e6e8ee; --muted: #9aa3b2;
+        --accent: #4da3ff; --grid: #232833;
+        --kpi-sel: #0e3a63; /* dark-blue background for the stats blocks while a range is selected */
+      }
+      * { box-sizing: border-box; }
+      /* All UI type: JetBrains Mono, vendored offline (fallback to a system monospace). */
+      body {
+        margin: 0; background: var(--bg); color: var(--ink);
+        font: 14px/1.5 "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      }
+      header { padding: 16px 20px; border-bottom: 1px solid var(--grid); display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; }
+      header h1 { font-size: 18px; margin: 0; }
+      .muted { color: var(--muted); font-size: 12px; }
+      .badge { font-size: 11px; padding: 2px 8px; border-radius: 10px; background: #2a1d1d; color: #ff9d9d; border: 1px solid #4a2a2a; }
+      main { padding: 16px 20px; }
+      .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 10px; }
+      .kpi { background: var(--panel); border: 1px solid var(--grid); border-radius: 10px; padding: 12px 14px; }
+      .kpi .label { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .04em; }
+      .kpi .value { font-size: 22px; font-weight: 600; margin-top: 2px; }
+      .kpi .sub { color: var(--muted); font-size: 11px; margin-top: 2px; }
+      /* The live "next poll" countdown lives in the Total-energy KPI's sub-line. */
+      .kpi .cd { margin-top: 3px; }
+      .kpi .cd #pollCountdown { color: var(--accent); font-size: 11px; }
+      /* Stats blocks highlight dark-blue when a time-range selection is active. */
+      .kpis.selected .kpi { background: var(--kpi-sel); }
+      /* Beneath the chart: two half-width blocks side by side — the plain-English
+         explanation (left) and the energy-by-phase breakdown (right); stacks on narrow. */
+      .below { grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 10px; margin-bottom: 10px; align-items: start; }
+      .below > * { background: var(--panel); border: 1px solid var(--grid); border-radius: 10px; padding: 12px 14px; }
+      .below h2 { font-size: 13px; margin: 0 0 8px; color: var(--ink); font-weight: 600; }
+      /* The plain-English "how each number is calculated" block (left half). */
+      /* Its type is enlarged ~25% over the breakdown's base (body 12→15, heading 13→16). */
+      .explain h2 { font-size: 16px; }
+      .explain p { margin: 0 0 8px; font-size: 15px; line-height: 1.5; color: var(--ink); }
+      .explain p:last-child { margin-bottom: 0; }
+      .explain code { background: #232833; padding: 0 4px; border-radius: 4px; }
+      #below { display: none; } /* hidden until the first data row; onPayload shows it as a grid */
+      /* Per-phase energy breakdown panel (prefill / cache / decode / reasoning). */
+      .bd-row { display: flex; justify-content: space-between; gap: 12px; padding: 3px 0; font-size: 13px; }
+      .bd-row .bd-label { color: var(--muted); }
+      .bd-row .bd-val { white-space: nowrap; }
+      .bd-note { color: #ffce8a; font-size: 11px; margin-top: 8px; line-height: 1.4; }
+      .bd-note.warn { color: #ff9d9d; }
+      .chart-wrap { position: relative; display: flex; flex-direction: column; background: var(--panel); border: 1px solid var(--grid); border-radius: 10px; padding: 12px; height: 420px; margin-bottom: 10px; }
+      /* The canvas + its selection overlay occupy all but the footer strip. */
+      .chart-canvas { position: relative; flex: 1 1 auto; min-height: 0; }
+      /* Selection highlight: a real-time overlay band over the plot area. */
+      #dragBand {
+        position: absolute; z-index: 1; display: none; pointer-events: none;
+        background: rgba(77,163,255,0.12);
+        border-left: 1px solid rgba(77,163,255,0.6);
+        border-right: 1px solid rgba(77,163,255,0.6);
+      }
+      /* The single selection control: a footer strip beneath the x-axis labels. */
+      .chart-foot { display: flex; justify-content: flex-end; padding-top: 10px; }
+      #zoomBtn {
+        font-family: inherit; font-size: 12px; line-height: 1;
+        background: rgba(23,26,33,0.94); color: var(--ink);
+        border: 1px solid var(--grid); border-radius: 8px; padding: 6px 10px; cursor: pointer;
+      }
+      #zoomBtn:hover:not(:disabled) { border-color: var(--accent); }
+      #zoomBtn:disabled { opacity: 0.45; cursor: default; }
+      #empty { display: none; padding: 40px; text-align: center; color: var(--muted); }
+      a { color: var(--accent); }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1>Opencode Power Consumption Estimate</h1>
+      <span class="muted" id="gen"></span>
+      <span class="muted" id="rate"></span>
+      <span class="badge">cost: lower-bound estimate</span>
+    </header>
+    <main>
+      <div class="kpis" id="kpis"></div>
+
+      <div class="chart-wrap">
+        <div class="chart-canvas">
+          <canvas id="chart"></canvas>
+          <div id="dragBand"></div>
+        </div>
+        <div class="chart-foot">
+          <button id="zoomBtn" type="button" title="Drag across the chart to select a time window, then zoom to it">zoom to selection</button>
+        </div>
+      </div>
+
+      <div class="below" id="below">
+        <div class="explain" id="explain">
+          <h2>How each number is calculated</h2>
+          <p>Each dot is one model call; its height is the <strong>energy that call used, in joules</strong> — not a price and not a live watt reading.</p>
+          <p>The numbers are <strong>estimated, not metered</strong>. We measured the machine's energy use on its <strong>CPU, GPU, and Apple Neural Engine</strong> with macOS' <code>powermetrics</code> tool while it processed a batch of text, then derived an energy cost <em>per token</em> — one rate for <strong>reading</strong> input, one for <strong>writing</strong> output. A call's energy is those per-token rates × the tokens it used.</p>
+          <p>Energy (joules) is power (watts) × time. To read an instantaneous <strong>watt</strong> figure we'd divide a call's energy by how long it ran; this page instead reports the <strong>total energy per call</strong>, which is what adds up across the log.</p>
+          <p>Every figure here is a <strong>lower-bound estimate</strong>: the measurement covered only that CPU+GPU+ANE subset — <em>not</em> memory, storage, or the screen — so each number is a floor, and the real total is higher.</p>
+          <p>The dollar cost is that energy × the price of electricity. The rate shown is <strong>residential usage in Washington, DC</strong> (≈ 25.98 ¢/kWh, <a href="https://www.electricchoice.com/electricity-prices-by-state/washington-dc/" target="_blank" rel="noopener">source</a>); your own rate may differ.</p>
+        </div>
+        <div class="breakdown" id="breakdown"></div>
+      </div>
+      <div id="empty">No data rows yet. The dashboard will populate as <code>token-usage.md</code> grows.</div>
+    </main>
+
+    <script>
+      // ---- formatting (mirrors src/cost.js) ---------------------------------
+      const formatCostCents = (usd) => `${(usd * 100).toFixed(4)} ¢`;
+      const fmtInt = (n) => Number(n).toLocaleString();
+      const fmtJ = (j) => j >= 1e6 ? `${(j / 1e6).toFixed(2)} MJ` : `${fmtInt(Math.round(j))} J`;
+
+      // y-axis tick label: thousands of joules with a "/J" suffix ("5K/J", "10K/J"; "M/J" if ≥ 1e6).
+      // The 0 tick is hidden (the callback returns '' for 0).
+      const fmtK = (v) => {
+        if (v >= 1e6) return `${(v / 1e6).toFixed(1).replace(/\.0$/, '')}M/J`;
+        return `${Math.round(v / 1000)}K/J`;
+      };
+      // x-axis tick label: "YY|MM|DD" at a day boundary (UTC, to match the day bands + per-day rollup).
+      const fmtDay = (ts) => {
+        const d = new Date(ts);
+        const yy = String(d.getUTCFullYear()).slice(2);
+        const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
+        const dd = String(d.getUTCDate()).padStart(2, '0');
+        return `${yy}|${mm}|${dd}`;
+      };
+      // Human-readable timestamp for the tooltip title (local time).
+      const fmtStamp = (ts) => {
+        const d = new Date(ts);
+        const p = (n) => String(n).padStart(2, '0');
+        return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+      };
+      // Tooltip task text, truncated to 100 characters (ellipsis when longer).
+      const fmtTask = (t) => {
+        const s = String(t || '');
+        return s.length > 100 ? `${s.slice(0, 100)}…` : s;
+      };
+
+      // KPI figures as a pure function of a record subset — shared by the full-range
+      // and selection-scoped paths so the two cannot drift.
+      function computeTotals(records, usdPerJ) {
+        const calls = records.length;
+        const energyJ = records.reduce((s, r) => s + r.power, 0);
+        const costUsd = energyJ * usdPerJ;
+        const peakJ = calls ? records.reduce((m, r) => Math.max(m, r.power), 0) : 0;
+        const meanCostUsd = calls ? costUsd / calls : 0;
+        const activeDays = new Set(records.map((r) => String(r.time).slice(0, 10))).size;
+        return { calls, energyJ, costUsd, peakJ, meanCostUsd, activeDays };
+      }
+
+      // Per-phase energy breakdown (mirrors src/cost.js energyBreakdown). Cache is
+      // reported SEPARATELY so it can be flagged as unmeasured, not blended in.
+      function energyBreakdown(records, m) {
+        const inT = records.reduce((s, r) => s + (r.in || 0), 0);
+        const cacheT = records.reduce((s, r) => s + (r.cache || 0), 0);
+        const outT = records.reduce((s, r) => s + (r.out || 0), 0);
+        const reasonT = records.reduce((s, r) => s + (r.reason || 0), 0);
+        const prefillJ = inT * m.prefillJpt;
+        const cacheJ = cacheT * m.prefillJpt; // same rate — flagged, not independently measured
+        const decodeJ = outT * m.decodeJpt;
+        const reasoningJ = reasonT * m.decodeJpt;
+        const totalJ = prefillJ + cacheJ + decodeJ + reasoningJ;
+        const pct = (j) => (totalJ > 0 ? (j / totalJ) * 100 : 0);
+        const largeContextCalls = records.filter(
+          (r) => (r.in || 0) + (r.cache || 0) > m.largeContextTokens
+        ).length;
+        return {
+          prefill: { tokens: inT, j: prefillJ, pct: pct(prefillJ) },
+          cache: { tokens: cacheT, j: cacheJ, pct: pct(cacheJ) },
+          decode: { tokens: outT, j: decodeJ, pct: pct(decodeJ) },
+          reasoning: { tokens: reasonT, j: reasoningJ, pct: pct(reasoningJ) },
+          totalJ,
+          largeContextTokens: m.largeContextTokens,
+          largeContextCalls,
+        };
+      }
+
+      const DAY_MS = 86400000;
+
+      // ---- per-day shaded bands plugin -------------------------------------
+      const dayBandsPlugin = {
+        id: 'dayBands',
+        beforeDatasetsDraw(chart, _args, opts) {
+          const bands = (opts && opts.bands) || [];
+          const { ctx, chartArea, scales } = chart;
+          if (!chartArea || !scales || !scales.x) return;
+          const x = scales.x;
+          ctx.save();
+          bands.forEach((b, i) => {
+            const x0 = x.getPixelForValue(b.start);
+            const x1 = x.getPixelForValue(b.end);
+            const c0 = Math.max(x0, chartArea.left);
+            const c1 = Math.min(x1, chartArea.right);
+            if (c1 <= c0) return;
+            ctx.fillStyle = i % 2 ? 'rgba(255,255,255,0.05)' : 'rgba(255,255,255,0.0)';
+            ctx.fillRect(c0, chartArea.top, c1 - c0, chartArea.height);
+          });
+          ctx.restore();
+        },
+      };
+
+      // ---- x-axis: exactly one tick per day at midnight, labeled "YY|MM|DD" --
+      // Replaces the auto tick set with one tick at each UTC midnight in the
+      // visible range (aligned with the per-day shaded bands). Falls back to the
+      // two endpoints when the window holds fewer than two midnights (a deep zoom)
+      // so the axis is never blank.
+      const dayTicksPlugin = {
+        id: 'dayTicks',
+        afterBuildTicks(scale) {
+          if (scale.type !== 'linear' || scale.id !== 'x') return;
+          const min = scale.min, max = scale.max;
+          if (min == null || max == null || !isFinite(min) || !isFinite(max) || max <= min) return;
+          const start = Math.floor(min / DAY_MS) * DAY_MS;
+          const ticks = [];
+          for (let t = start; t <= max; t += DAY_MS) ticks.push(t);
+          if (ticks.length < 2) ticks.length = 0, ticks.push(min, max);
+          scale.ticks = ticks; // numbers; the x-axis tick callback formats them
+        },
+      };
+
+      // ---- module state (persists across auto-refresh) ---------------------
+      let chart = null;
+      let allRecords = [];        // sorted by time, from the last payload
+      let rate = { usdPerJ: 0, label: '' };
+      let qualifier = 'lower-bound estimate';
+      let energyModel = { prefillJpt: 0.05, decodeJpt: 0.38, fullSystemFactor: 5, largeContextTokens: 50000 };
+      let lastSig = '';
+      let lastPayload = null;
+      let zoomed = false;         // is the x-axis currently zoomed to `sel`
+      const sel = { active: false, startMs: null, endMs: null }; // committed selection
+      const drag = { active: false, x0: 0, x1: 0 };              // in-progress drag (canvas px)
+      let dragLayout = null;      // cached plot-area layout for reflow-free live positioning
+      let skipped = 0;            // rows the parser skipped (global, from the payload)
+      let POLL_MS = 3000;         // poll interval, from payload.pollMs (server config)
+      let nextPollAt = 0;         // epoch ms of the next scheduled poll (drives the countdown)
+      let polling = false;        // guards against overlapping fetches
+      let lastError = '';         // shown in the countdown slot on a failed poll
+
+      // Static DOM (siblings of the canvas inside the chart block).
+      let band = null, zoomBtn = null;
+
+      function fullRange() {
+        if (!allRecords.length) return [0, 1];
+        const firstTs = Date.parse(allRecords[0].time);
+        const lastTs = Date.parse(allRecords[allRecords.length - 1].time);
+        return [Math.floor(firstTs / DAY_MS) * DAY_MS, Math.ceil(lastTs / DAY_MS) * DAY_MS];
+      }
+
+      // The x-axis window: the selection when zoomed, otherwise the full range.
+      function xRange() {
+        return zoomed && sel.active ? [sel.startMs, sel.endMs] : fullRange();
+      }
+
+      function buildBands(days) {
+        return days.map((d) => {
+          const start = Date.parse(`${d.day}T00:00:00Z`);
+          return { start, end: start + DAY_MS };
+        });
+      }
+
+      // ---- selection overlay band (real-time + committed) ------------------
+      function bandLayout() {
+        const ca = chart.chartArea;
+        const cRect = chart.canvas.getBoundingClientRect();
+        // The band is absolutely positioned within .chart-canvas (its offset parent).
+        const wRect = band.parentElement.getBoundingClientRect();
+        return { ca, offX: cRect.left - wRect.left, offY: cRect.top - wRect.top };
+      }
+      function positionBand(x0canvas, x1canvas, layout) {
+        if (!chart || !chart.chartArea || !band) return;
+        const L = layout || bandLayout();
+        const { ca, offX, offY } = L;
+        const left = offX + Math.max(ca.left, Math.min(x0canvas, x1canvas));
+        const right = offX + Math.min(ca.right, Math.max(x0canvas, x1canvas));
+        const w = right - left;
+        band.style.left = `${left}px`;
+        band.style.top = `${offY + ca.top}px`;
+        band.style.width = `${Math.max(0, w)}px`;
+        band.style.height = `${ca.height}px`;
+        band.style.display = w > 1 ? 'block' : 'none';
+      }
+      // Show the committed selection as a band (value→pixel, so it repositions on refresh);
+      // hidden while zoomed (the whole view is the selection) and when there is none.
+      function showCommittedBand() {
+        if (sel.active && !zoomed && chart) {
+          positionBand(chart.scales.x.getPixelForValue(sel.startMs), chart.scales.x.getPixelForValue(sel.endMs));
+        } else if (band) {
+          band.style.display = 'none';
+        }
+      }
+
+      // ---- KPI strip (full-range or selection-scoped) ----------------------
+      function renderKPIs(records) {
+        const t = computeTotals(records, rate.usdPerJ);
+        const rangeUpper = t.costUsd * energyModel.fullSystemFactor;
+        // The Total-energy card folds in the call/skip counts + a live "next poll"
+        // countdown (a #pollCountdown span the ticker re-binds every tick).
+        const kpis = [
+          ['Total cost', formatCostCents(t.costUsd), `${t.costUsd.toFixed(4)} $ · ${qualifier}`, false],
+          ['Cost range', `$${t.costUsd.toFixed(4)} – $${rangeUpper.toFixed(2)}`, `×${energyModel.fullSystemFactor} full-system (mem/IO/display); cache & long-context not incl. → likely higher`, false],
+          ['Total energy', fmtJ(t.energyJ), `${fmtInt(t.calls)} calls · ${fmtInt(skipped)} skipped`, true],
+          ['Peak call', fmtJ(t.peakJ), `${formatCostCents(t.peakJ * rate.usdPerJ)} per call`, false],
+          ['Mean cost / call', formatCostCents(t.meanCostUsd), qualifier, false],
+          ['Active days', fmtInt(t.activeDays), sel.active ? 'selected window' : 'all data', false],
+        ];
+        document.getElementById('kpis').innerHTML = kpis
+          .map(([label, value, sub, cd]) =>
+            `<div class="kpi"><div class="label">${label}</div><div class="value">${value}</div>` +
+            `<div class="sub">${sub}${cd ? '<div class="cd"><span id="pollCountdown">…</span></div>' : ''}</div></div>`
+          )
+          .join('');
+        updateCountdown();
+      }
+
+      // The per-phase breakdown panel: shows the prefill-vs-decode-vs-cache split
+      // explicitly, with the cache + large-context under-counts called out.
+      function renderBreakdown(records) {
+        const b = energyBreakdown(records, energyModel);
+        const line = (label, o, note) =>
+          `<div class="bd-row"><span class="bd-label">${label}</span>` +
+          `<span class="bd-val">${fmtInt(o.tokens)} tok · ${fmtJ(o.j)} · ${o.pct.toFixed(1)}%</span></div>` +
+          (note ? `<div class="bd-note ${note.warn ? 'warn' : ''}">${note.text}</div>` : '');
+        const rows = [
+          line('Prefill — reading your prompt', b.prefill, null),
+          line('Cache re-read — re-reading context already seen', b.cache, {
+            warn: true,
+            text: 'Charged at the prefill rate, but NOT independently measured (the measurement was cache-defeated) and memory is excluded → very likely UNDER-counted. This is the largest share of total energy.',
+          }),
+          line('Decode — generating the answer', b.decode, null),
+          line('Reasoning — internal thinking', b.reasoning, b.reasoning.tokens ? null : { text: '0 reasoning tokens in the current log.' }),
+        ].join('');
+        const largeNote = b.largeContextCalls
+          ? `<div class="bd-note warn">${b.largeContextCalls} call(s) exceed ${fmtInt(b.largeContextTokens)} input+cache tokens — per-token energy rises with context length but was not measured there, so those are likely under-counted too.</div>`
+          : '';
+        document.getElementById('breakdown').innerHTML =
+          `<h2>Energy by phase (lower bound — CPU+GPU+ANE subset)</h2>` +
+          rows +
+          largeNote +
+          `<div class="bd-note">Total ≈ ${fmtJ(b.totalJ)} · cache re-reads and large contexts are not fully modeled, so the real figure is higher.</div>`;
+      }
+
+      function applySelectionUI() {
+        let subset = allRecords;
+        if (sel.active && sel.startMs != null) {
+          subset = allRecords.filter((r) => {
+            const t = Date.parse(r.time);
+            return t >= sel.startMs && t <= sel.endMs;
+          });
+        }
+        renderKPIs(subset);
+        renderBreakdown(subset);
+        // Highlight the stats blocks dark-blue whenever a range is selected (zoomed or not).
+        document.getElementById('kpis').classList.toggle('selected', sel.active);
+        showCommittedBand();
+        updateButton();
+      }
+
+      // ---- the single lower-right button: "zoom to selection" / "remove …" --
+      function updateButton() {
+        if (!zoomBtn) return;
+        const cv = chart ? chart.canvas : document.getElementById('chart');
+        if (zoomed) {
+          zoomBtn.textContent = 'remove selection';
+          zoomBtn.disabled = false;
+          if (cv) cv.style.cursor = 'default'; // drag-select is disabled on a zoomed view
+        } else {
+          zoomBtn.textContent = 'zoom to selection';
+          zoomBtn.disabled = !sel.active;
+          if (cv) cv.style.cursor = 'crosshair';
+        }
+      }
+
+      function zoomToSel() {
+        if (!sel.active || !chart) return;
+        zoomed = true;
+        chart.options.scales.x.min = sel.startMs;
+        chart.options.scales.x.max = sel.endMs;
+        chart.update();
+        if (band) band.style.display = 'none'; // the whole view is now the selection
+        applySelectionUI();
+      }
+
+      function removeSelection() {
+        const wasZoomed = zoomed;
+        sel.active = false;
+        sel.startMs = sel.endMs = null;
+        zoomed = false;
+        if (chart) {
+          const [min, max] = fullRange();
+          chart.options.scales.x.min = min;
+          chart.options.scales.x.max = max;
+          wasZoomed ? chart.update() : chart.draw();
+        }
+        if (band) band.style.display = 'none';
+        applySelectionUI();
+      }
+
+      // ---- chart build (recreated when the data signature changes) ---------
+      function buildChart() {
+        const [xMin, xMax] = xRange();
+        const bands = buildBands((lastPayload && lastPayload.days) || []);
+        const records = allRecords;
+        const pts = records.map((r) => ({
+          x: Date.parse(r.time),
+          y: r.power,
+          cost: r.cost,
+          total: r.total,
+          time: r.time,
+          task: r.task,
+        }));
+
+        const ctx = document.getElementById('chart');
+        if (chart) chart.destroy();
+        chart = new Chart(ctx, {
+          type: 'scatter',
+          data: {
+            datasets: [
+              {
+                data: pts,
+                backgroundColor: 'rgba(77,163,255,0.7)',
+                pointRadius: 2,
+                order: 1,
+              },
+            ],
+          },
+          options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            animation: false,
+            interaction: { mode: 'nearest', intersect: true },
+            scales: {
+              x: {
+                type: 'linear',
+                min: xMin,
+                max: xMax,
+                title: { display: false }, // no "time" axis title
+                ticks: {
+                  color: '#9aa3b2',
+                  autoSkip: false,
+                  callback: (v) => fmtDay(v),
+                },
+                grid: { display: false }, // no vertical grid lines
+              },
+              y: {
+                type: 'linear',
+                position: 'left',
+                beginAtZero: true,
+                title: { display: false }, // no "energy" axis title
+                ticks: {
+                  color: '#9aa3b2',
+                  stepSize: 5000,
+                  callback: (v) => (v === 0 ? '' : fmtK(v)),
+                },
+                grid: { color: '#232833' }, // horizontal grid retained
+              },
+            },
+            plugins: {
+              dayBands: { bands },
+              tooltip: {
+                displayColors: false, // no color square
+                callbacks: {
+                  title: (items) => (items[0] ? fmtStamp(items[0].parsed.x) : ''),
+                  label: (item) => {
+                    const p = item.raw;
+                    return [
+                      `energy: ${fmtJ(p.y)}`,
+                      `cost: ${formatCostCents(p.cost)}`,
+                      `total tokens: ${fmtInt(p.total)}`,
+                      `task: ${fmtTask(p.task)}`,
+                    ];
+                  },
+                },
+              },
+              legend: { display: false }, // no "Energy / call" legend
+            },
+          },
+          plugins: [dayBandsPlugin, dayTicksPlugin],
+        });
+        wireSelection();
+      }
+
+      // ---- drag-to-select (real-time overlay) + the zoom button -----------
+      function wireSelection() {
+        const cv = chart.canvas;
+        cv.onmousedown = (e) => {
+          if (zoomed) return; // no second-level zoom: dragging is disabled on a zoomed view
+          drag.active = true;
+          drag.x0 = drag.x1 = e.offsetX;
+          // Cache the plot-area layout so the live band moves without forcing a
+          // reflow on every mousemove.
+          dragLayout = bandLayout();
+          positionBand(drag.x0, drag.x1, dragLayout);
+        };
+        cv.onmousemove = (e) => {
+          if (!drag.active || !dragLayout) return;
+          drag.x1 = e.offsetX;
+          positionBand(drag.x0, drag.x1, dragLayout); // real-time
+        };
+        cv.onmouseup = () => {
+          if (!drag.active) return;
+          const px0 = drag.x0, px1 = drag.x1;
+          drag.active = false;
+          drag.x0 = drag.x1 = 0;
+          dragLayout = null;
+          if (Math.abs(px1 - px0) < 5) { removeSelection(); return; } // a click clears
+          const a = chart.scales.x.getValueForPixel(px0);
+          const b = chart.scales.x.getValueForPixel(px1);
+          sel.active = true;
+          sel.startMs = Math.min(a, b);
+          sel.endMs = Math.max(a, b);
+          applySelectionUI(); // shows the committed band + recomputes KPIs
+        };
+        cv.onmouseleave = () => {
+          if (!drag.active) return;
+          drag.active = false;
+          drag.x0 = drag.x1 = 0;
+          dragLayout = null;
+          showCommittedBand();
+        };
+      }
+
+      // The button toggles between zooming to the selection and removing it.
+      document.addEventListener('DOMContentLoaded', () => {
+        band = document.getElementById('dragBand');
+        zoomBtn = document.getElementById('zoomBtn');
+        zoomBtn.addEventListener('click', () => (zoomed ? removeSelection() : zoomToSel()));
+      });
+
+      function onPayload(payload) {
+        lastPayload = payload;
+        allRecords = payload.records.slice().sort((a, b) => Date.parse(a.time) - Date.parse(b.time));
+        rate = payload.rate;
+        qualifier = payload.qualifier || 'lower-bound estimate';
+        if (payload.energyModel) energyModel = { ...energyModel, ...payload.energyModel };
+        skipped = payload.skipped || 0;     // global parse diagnostic, shown in the Total-energy KPI
+        POLL_MS = payload.pollMs || 3000;   // the server's configured poll interval
+        lastError = '';                     // a successful payload clears any prior error
+
+        const hasData = payload.totals.calls > 0;
+        document.getElementById('empty').style.display = hasData ? 'none' : 'block';
+        document.querySelector('.chart-wrap').style.display = hasData ? 'flex' : 'none';
+        document.getElementById('below').style.display = hasData ? 'grid' : 'none';
+
+        document.getElementById('gen').textContent = `updated ${new Date(payload.generatedAt).toLocaleString()}`;
+        document.getElementById('rate').textContent = `rate ${payload.rate.label}`;
+
+        // Rebuild the chart only when the data actually changed (avoids flicker on idle
+        // polls). The KPI strip + breakdown render in both branches so the "next poll"
+        // countdown always has a home, even before the first data row.
+        if (!hasData && sel.active) removeSelection();
+        const last = allRecords.length ? allRecords[allRecords.length - 1].time : '';
+        const sig = `${allRecords.length}:${last}`;
+        if (sig !== lastSig) {
+          lastSig = sig;
+          buildChart();
+        }
+        applySelectionUI(); // repositions the committed band + updates KPIs/breakdown/button
+        updateCountdown();  // reflect any just-cleared error / the current countdown
+      }
+
+      // ---- the "next poll" countdown (drives + reflects the auto-refresh) ----
+      function remainingMs() {
+        return nextPollAt ? Math.max(0, nextPollAt - Date.now()) : 0;
+      }
+      function fmtCountdown(ms) {
+        if (lastError) return lastError;
+        if (!nextPollAt) return 'connecting…';
+        return `next poll in ${(ms / 1000).toFixed(1)}s`;
+      }
+      function updateCountdown() {
+        const el = document.getElementById('pollCountdown');
+        if (el) el.textContent = fmtCountdown(remainingMs());
+      }
+
+      async function refresh() {
+        try {
+          // Relative (not '/data.json') so the page works both at the site root and
+          // under a project-Pages subpath like https://…/opencode/.
+          const res = await fetch('data.json', { cache: 'no-store' });
+          const payload = await res.json();
+          onPayload(payload);
+        } catch (err) {
+          lastError = `connection error: ${err.message}`; // shown in the countdown slot
+          updateCountdown();
+        }
+      }
+
+      // Chart text uses JetBrains Mono too.
+      if (window.Chart) Chart.defaults.font.family = "'JetBrains Mono', ui-monospace, monospace";
+
+      // First paint so the "next poll" countdown has a home before the first payload.
+      nextPollAt = Date.now() + POLL_MS;
+      renderKPIs([]);
+      refresh(); // fetch the first payload immediately
+      // A single ticker both drives the "next poll" countdown and triggers the refresh, so
+      // the two stay in lockstep (no drift). 100 ms gives a smooth, real-time readout.
+      setInterval(() => {
+        const rem = remainingMs();
+        updateCountdown();
+        if (rem <= 0 && !polling) {
+          polling = true;
+          nextPollAt = Date.now() + POLL_MS;
+          refresh().finally(() => { polling = false; });
+        }
+      }, 100);
+    </script>
+  </body>
+  </html>
